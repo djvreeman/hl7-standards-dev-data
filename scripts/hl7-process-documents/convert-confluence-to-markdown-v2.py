@@ -133,6 +133,12 @@ def sanitize_filename(title):
     title = re.sub(r"_+$", "", title)
     return title
 
+def is_complete_jpeg(path):
+    """True if the file has both the JPEG start and end markers."""
+    with open(path, 'rb') as file:
+        data = file.read()
+    return data.startswith(b"\xff\xd8") and data.rstrip(b"\0").endswith(b"\xff\xd9")
+
 def download_attachment(attachment_url, token, output_path, expected_size=None):
     """Download a file. Returns None on success, or the reason it failed.
 
@@ -156,10 +162,12 @@ def download_attachment(attachment_url, token, output_path, expected_size=None):
                 file.write(chunk)
         actual_size = os.path.getsize(partial_path)
         if expected_size is not None and actual_size != int(expected_size):
-            # Confluence's recorded size is wrong for some old files, so a larger file is
-            # accepted. A short file is truncated, and HTML is probably an error page.
+            # The site can serve a JPEG at a different size than Confluence lists, larger or
+            # smaller, so a complete JPEG is accepted. Otherwise a short file is truncated,
+            # and HTML is probably an error page.
             is_html = "text/html" in response.headers.get("Content-Type", "")
-            if actual_size < int(expected_size) or is_html:
+            is_short = actual_size < int(expected_size) and not is_complete_jpeg(partial_path)
+            if is_short or is_html:
                 return f"got {actual_size} bytes, expected {expected_size}"
             log_message(f"⚠️ {os.path.basename(output_path)} is {actual_size} bytes, but Confluence lists {expected_size}")
         os.replace(partial_path, output_path)
@@ -301,12 +309,13 @@ def download_selected_attachments(base_url, token, page_id, attachments, output_
     for attachment in attachments:
         title = attachment.get("title") or "attachment"
         filename = safe_attachment_filename(title)
-        if filename in used_names:
+        # Compare without case: macOS and Windows treat A.pdf and a.pdf as one file.
+        if filename.lower() in used_names:
             _, numeric_id = attachment_ids(attachment)
             stem, dot, ext = filename.rpartition(".")
             suffix = numeric_id or "dup"
             filename = f"{stem}-{suffix}.{ext}" if dot else f"{filename}-{suffix}"
-        used_names.add(filename)
+        used_names.add(filename.lower())
 
         full_url = attachment_download_url(base_url, attachment)
         if not full_url:
@@ -472,12 +481,19 @@ def convert_confluence_markup(content_html, base_url, token, page_id, space_key,
         elif attachment:
             image.replace_with(attachment_tag(attachment))
 
+    # Older pages use ac:macro for the same thing.
+    for macro in soup.find_all("ac:macro"):
+        macro.name = "ac:structured-macro"
+
     # Innermost first, so a macro's body is already converted when it is unwrapped.
     for macro in reversed(soup.find_all("ac:structured-macro")):
         name = macro.get("ac:name", "")
         params = {}
+        voters = []
         for param in macro.find_all("ac:parameter", recursive=False):
-            reference = param.find(["ri:url", "ri:attachment", "ri:user", "ri:page"])
+            reference = param.find(["ri:url", "ri:attachment", "ri:user", "ri:page", "a"])
+            if name == "vote":
+                voters.extend("@" + lookup_user(base_url, token, user) for user in param.find_all("ri:user"))
             params[param.get("ac:name", "")] = (param.get_text().strip(), reference)
             param.extract()
 
@@ -506,6 +522,8 @@ def convert_confluence_markup(content_html, base_url, token, page_id, space_key,
                 if option.strip():
                     options.append(text_tag("li", option.strip()))
             block.append(options)
+            if voters:
+                block.append(text_tag("p", "Listed voters: " + ", ".join(voters)))
             block.append(text_tag("p", "[Votes cast are stored by the macro and are not in this export]"))
             macro.replace_with(block)
         elif name == "profile" and params.get("user", ("", None))[1]:
@@ -529,6 +547,8 @@ def convert_confluence_markup(content_html, base_url, token, page_id, space_key,
                 target = None
                 if reference is not None and reference.name == "ri:attachment":
                     target = attachment_tag(reference)
+                elif reference is not None and reference.name == "a":
+                    target = reference.extract()
                 elif reference is not None and reference.name == "ri:url":
                     target = link_tag(soup, reference.get("ri:value", ""), reference.get("ri:value", ""))
                 elif reference is not None and reference.name == "ri:page":
